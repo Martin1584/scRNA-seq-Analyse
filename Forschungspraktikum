@@ -1,0 +1,466 @@
+# =============================
+# Script to analyze single-cell RNA-seq data
+# Dataset: GSE161277
+# =============================
+
+# -----------------------------
+# 0. Load libraries
+# -----------------------------
+# Seurat: zentrale Analyseplattform für scRNA-seq-Daten
+library(Seurat)
+
+# dplyr: Datenmanipulation und Filterung tabellarischer Ergebnisse
+library(dplyr)
+
+# clusterProfiler / org.Hs.eg.db / enrichplot: funktionelle Anreicherung und Visualisierung
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(enrichplot)
+
+# clustree: Bewertung der Clusterstabilität über verschiedene Resolutionen
+library(clustree)
+
+# SingleR / celldex: automatische Zelltypannotation mit Referenzdatensätzen
+library(SingleR)
+library(celldex)
+
+# ggplot2 / ggrepel: Volcano Plot und Beschriftung auffälliger Gene
+library(ggplot2)
+library(ggrepel)
+
+# Fester Seed für reproduzierbare Ergebnisse
+set.seed(42)
+
+# -----------------------------
+# Set working directory
+# -----------------------------
+# Arbeitsverzeichnis mit Rohdaten und Speicherort der Ergebnisse
+setwd("C:/Users/marti/Desktop/Uni Lokal/Forschungspraktikum Bioinformatik")
+
+# -----------------------------
+# 1. Load raw 10X data
+# -----------------------------
+# Einlesen der Rohdaten einzelner Proben im 10X-Format
+pat0_c  <- Read10X("GSE161277_RAW/Patient0_Carcinoma")
+
+pat1_a  <- Read10X("GSE161277_RAW/Patient1_Adenoma")
+pat1_c  <- Read10X("GSE161277_RAW/Patient1_Carcinoma")
+pat1_n  <- Read10X("GSE161277_RAW/Patient1_Normal")
+
+pat2_a  <- Read10X("GSE161277_RAW/Patient2_Adenoma")
+pat2_c  <- Read10X("GSE161277_RAW/Patient2_Carcinoma")
+pat2_n  <- Read10X("GSE161277_RAW/Patient2_Normal")
+pat2_p  <- Read10X("GSE161277_RAW/Patient2_Para-Cancer")
+
+pat3_a1 <- Read10X("GSE161277_RAW/Patient3_Adenoma_1")
+pat3_a2 <- Read10X("GSE161277_RAW/Patient3_Adenoma_2")
+pat3_b  <- Read10X("GSE161277_RAW/Patient3_Blood")
+pat3_c  <- Read10X("GSE161277_RAW/Patient3_Carcinoma")
+pat3_n  <- Read10X("GSE161277_RAW/Patient3_Normal")
+
+# -----------------------------
+# 2. Helper function
+# -----------------------------
+# Standardisierte Erstellung von Seurat-Objekten inklusive Metadaten
+create_obj <- function(counts, project, condition, patient) {
+  obj <- CreateSeuratObject(
+    counts = counts,
+    project = project,
+    min.cells = 3,
+    min.features = 200
+  )
+  obj$condition <- condition
+  obj$patient   <- patient
+  return(obj)
+}
+
+# -----------------------------
+# 3. Create Seurat objects
+# -----------------------------
+# Zusammenführen aller Proben in eine Liste für die weitere Verarbeitung
+all_obj <- list(
+  create_obj(pat0_c, "pat0_c", "carcinoma", "pat0"),
+  create_obj(pat1_a, "pat1_a", "adenoma", "pat1"),
+  create_obj(pat1_c, "pat1_c", "carcinoma", "pat1"),
+  create_obj(pat1_n, "pat1_n", "normal", "pat1"),
+  create_obj(pat2_a, "pat2_a", "adenoma", "pat2"),
+  create_obj(pat2_c, "pat2_c", "carcinoma", "pat2"),
+  create_obj(pat2_n, "pat2_n", "normal", "pat2"),
+  create_obj(pat2_p, "pat2_p", "para_cancer", "pat2"),
+  create_obj(pat3_a1, "pat3_a1", "adenoma", "pat3"),
+  create_obj(pat3_a2, "pat3_a2", "adenoma", "pat3"),
+  create_obj(pat3_b, "pat3_b", "blood", "pat3"),
+  create_obj(pat3_c, "pat3_c", "carcinoma", "pat3"),
+  create_obj(pat3_n, "pat3_n", "normal", "pat3")
+)
+
+# -----------------------------
+# 4. Quality Control
+# -----------------------------
+# Berechnung des mitochondrialen Anteils als Qualitätsmetrik
+# Filterung:
+# - nFeature_RNA > 200: Ausschluss sehr armer / leerer Tröpfchen
+# - nFeature_RNA < 4000: Reduktion potenzieller Doublets
+# - percent.mt < 10: Ausschluss potenziell gestresster oder apoptotischer Zellen
+all_obj <- lapply(all_obj, function(x) {
+  x[["percent.mt"]] <- PercentageFeatureSet(x, pattern = "^MT-")
+  
+  x <- subset(
+    x,
+    subset = nFeature_RNA > 200 &
+      nFeature_RNA < 4000 &
+      percent.mt < 10
+  )
+  
+  return(x)
+})
+
+# Exemplarische Qualitätsplots für eine Probe
+qc_violin_plot <- VlnPlot(
+  all_obj[[1]],
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mt")
+)
+
+qc_scatter_plot <- FeatureScatter(
+  all_obj[[1]],
+  feature1 = "nCount_RNA",
+  feature2 = "percent.mt"
+)
+
+qc_violin_plot
+qc_scatter_plot
+
+# -----------------------------
+# Downsampling
+# -----------------------------
+# Vereinheitlichung der Zellzahl pro Probe, um sehr große Proben nicht zu dominant
+# in die Integration eingehen zu lassen
+all_obj <- lapply(all_obj, function(x) {
+  subset(x, downsample = 3000)
+})
+
+# -----------------------------
+# 5. Normalization
+# -----------------------------
+# Log-Normalisierung und Auswahl hochvariabler Gene für jede Probe
+all_obj <- lapply(all_obj, function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, nfeatures = 2000)
+  return(x)
+})
+
+# -----------------------------
+# 6. Integration
+# -----------------------------
+# Auswahl gemeinsamer Features und Anchor-basierte Integration zur Reduktion von Batch-Effekten
+features <- SelectIntegrationFeatures(all_obj, nfeatures = 1000)
+
+anchors <- FindIntegrationAnchors(all_obj, anchor.features = features)
+
+combined <- IntegrateData(anchors)
+
+rm(anchors)
+gc()
+
+# -----------------------------
+# 7. Clustering + UMAP
+# -----------------------------
+# Der integrierte Assay wird für PCA, Nachbarschaftsgraph und Clustering verwendet
+DefaultAssay(combined) <- "integrated"
+
+combined <- ScaleData(combined)
+combined <- RunPCA(combined)
+
+# Elbow-Plot zur Wahl der relevanten Hauptkomponenten
+elbow_plot <- ElbowPlot(combined)
+elbow_plot
+
+# Zusätzliche PCA-Diagnostik
+pca_loadings_plot <- VizDimLoadings(combined, dims = 1:2)
+pca_loadings_plot
+
+pca_heatmap_plot <- DimHeatmap(combined, dims = 1:10, cells = 500)
+pca_heatmap_plot
+
+# Aufbau des Nachbarschaftsgraphen auf Basis der ersten 10 PCs
+combined <- FindNeighbors(combined, dims = 1:10)
+
+# Test verschiedener Resolutionen zur Beurteilung stabiler Clusterstrukturen
+for (res in c(0.2, 0.4, 0.6, 0.8, 1.0)) {
+  combined <- FindClusters(combined, resolution = res)
+}
+
+clustree_plot <- clustree(combined)
+clustree_plot
+
+# Finale Clusterwahl
+combined <- FindClusters(combined, resolution = 0.6)
+
+# UMAP zur zweidimensionalen Visualisierung der Daten
+combined <- RunUMAP(combined, dims = 1:10)
+
+umap_clusters_plot  <- DimPlot(combined, label = TRUE)
+umap_condition_plot <- DimPlot(combined, group.by = "condition")
+umap_patient_plot   <- DimPlot(combined, group.by = "patient")
+
+umap_clusters_plot
+umap_condition_plot
+umap_patient_plot
+
+# -----------------------------
+# 8. Marker Gene
+# -----------------------------
+# Für Markeranalyse zurück auf den RNA-Assay, da die integrierten Werte
+# nicht für klassische Expressionsinterpretation gedacht sind
+DefaultAssay(combined) <- "RNA"
+combined <- JoinLayers(combined)
+
+Idents(combined) <- "seurat_clusters"
+
+# Identifikation von Cluster-spezifischen Marker-Genen
+markers <- FindAllMarkers(
+  combined,
+  only.pos = TRUE,
+  min.pct = 0.1,
+  logfc.threshold = 0.25
+)
+
+markers <- markers %>%
+  filter(p_val_adj < 0.05)
+
+# Speicherung der Marker-Gene
+saveRDS(markers, "markers_raw_clusters.rds")
+write.csv(markers, "markers_raw_clusters.csv", row.names = FALSE)
+
+# -----------------------------
+# 9. Annotation
+# -----------------------------
+# Manuelle Zelltypannotation auf Basis bekannter Marker-Gene
+new.cluster.ids <- c(
+  "0"  = "CD8+ T cells",
+  "1"  = "CD4+ T cells",
+  "2"  = "Memory B",
+  "3"  = "Activated CD8",
+  "4"  = "Naive T",
+  "5"  = "B cells",
+  "6"  = "Epithelial",
+  "7"  = "NK",
+  "8"  = "Plasma",
+  "9"  = "Secretory",
+  "10" = "Monocytes",
+  "11" = "Macrophages",
+  "12" = "Proliferating",
+  "13" = "Fibroblasts",
+  "14" = "GC B",
+  "15" = "Progenitor",
+  "16" = "Dendritic"
+)
+
+combined <- RenameIdents(combined, new.cluster.ids)
+combined$celltype <- Idents(combined)
+
+celltype_umap_plot <- DimPlot(combined, group.by = "celltype", label = TRUE)
+celltype_umap_plot
+
+# Visuelle Validierung der Annotation über kanonische Marker
+feature_marker_plot <- FeaturePlot(
+  combined,
+  features = c(
+    "CD8A", "CD4", "MS4A1", "NKG7",
+    "EPCAM", "COL1A1", "LYZ", "PECAM1"
+  )
+)
+feature_marker_plot
+
+# -----------------------------
+# 10. DE Analyse
+# -----------------------------
+# Vergleich zwischen Tumor- und Normalgewebe
+Idents(combined) <- "condition"
+
+de_tumor_vs_normal <- FindMarkers(
+  combined,
+  ident.1 = "carcinoma",
+  ident.2 = "normal"
+)
+
+de_tumor_vs_normal$gene <- rownames(de_tumor_vs_normal)
+
+# Volcano Plot
+# Visualisierung von Effektgröße und Signifikanz der differentiell exprimierten Gene
+de_tumor_vs_normal$log10_padj <- -log10(de_tumor_vs_normal$p_val_adj + 1e-300)
+
+de_tumor_vs_normal$regulation <- "not significant"
+de_tumor_vs_normal$regulation[
+  de_tumor_vs_normal$avg_log2FC > 1 & de_tumor_vs_normal$p_val_adj < 0.05
+] <- "upregulated"
+de_tumor_vs_normal$regulation[
+  de_tumor_vs_normal$avg_log2FC < -1 & de_tumor_vs_normal$p_val_adj < 0.05
+] <- "downregulated"
+
+# Auswahl der Top 10 Gene nach absoluter Effektgröße
+top_genes <- de_tumor_vs_normal %>%
+  filter(p_val_adj < 0.05) %>%
+  arrange(desc(abs(avg_log2FC))) %>%
+  head(10)
+
+volcano_plot <- ggplot(de_tumor_vs_normal, aes(x = avg_log2FC, y = log10_padj)) +
+  geom_point(aes(color = regulation), alpha = 0.6) +
+  scale_color_manual(values = c(
+    "upregulated" = "red",
+    "downregulated" = "blue",
+    "not significant" = "grey"
+  )) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_text_repel(data = top_genes, aes(label = gene)) +
+  theme_minimal()
+
+volcano_plot
+
+# -----------------------------
+# 11. GO Analyse
+# -----------------------------
+# Auswahl signifikant hochregulierter Gene für das GO-Enrichment
+genes_go <- de_tumor_vs_normal %>%
+  filter(avg_log2FC > 1 & p_val_adj < 0.01) %>%
+  pull(gene)
+
+# Umwandlung in ENTREZ-IDs für clusterProfiler
+gene_df <- bitr(
+  genes_go,
+  fromType = "SYMBOL",
+  toType = "ENTREZID",
+  OrgDb = org.Hs.eg.db
+)
+
+ego <- enrichGO(
+  gene = gene_df$ENTREZID,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP",
+  readable = TRUE
+)
+
+go_dotplot <- dotplot(ego)
+go_dotplot
+
+# -----------------------------
+# 12. SingleR
+# -----------------------------
+# Automatische Annotation auf Basis eines externen Referenzdatensatzes
+ref <- BlueprintEncodeData()
+
+expr <- GetAssayData(combined, layer = "data")
+
+pred <- SingleR(
+  test = expr,
+  ref = ref,
+  labels = ref$label.main
+)
+
+combined$SingleR_labels <- pred$labels
+
+singler_plot <- DimPlot(combined, group.by = "SingleR_labels", label = TRUE)
+singler_plot
+
+# -----------------------------
+# 13. Save results
+# -----------------------------
+# Speicherung der zentralen Analyseergebnisse
+saveRDS(combined, "combined_final.rds")
+write.csv(de_tumor_vs_normal, "DE_results.csv")
+write.csv(as.data.frame(ego), "GO_results.csv")
+
+cat("✅ Tabellen und Objekte gespeichert.\n")
+
+# -----------------------------
+# 14. Save all plots
+# -----------------------------
+# Alle erzeugten Plots werden gesammelt als PDF-Dateien gespeichert
+plot_dir <- "Final_pdf_Ergebnisse"
+
+if (!dir.exists(plot_dir)) {
+  dir.create(plot_dir)
+}
+
+ggsave(
+  filename = file.path(plot_dir, "01_QC_ViolinPlot.pdf"),
+  plot = qc_violin_plot,
+  width = 10, height = 6
+)
+
+ggsave(
+  filename = file.path(plot_dir, "02_QC_FeatureScatter.pdf"),
+  plot = qc_scatter_plot,
+  width = 7, height = 6
+)
+
+ggsave(
+  filename = file.path(plot_dir, "03_ElbowPlot.pdf"),
+  plot = elbow_plot,
+  width = 7, height = 6
+)
+
+ggsave(
+  filename = file.path(plot_dir, "04_PCA_Loadings.pdf"),
+  plot = pca_loadings_plot,
+  width = 10, height = 6
+)
+
+pdf(file.path(plot_dir, "05_PCA_Heatmap.pdf"), width = 12, height = 10)
+print(pca_heatmap_plot)
+dev.off()
+
+pdf(file.path(plot_dir, "06_Clustree.pdf"), width = 10, height = 8)
+print(clustree_plot)
+dev.off()
+
+ggsave(
+  filename = file.path(plot_dir, "07_UMAP_Clusters.pdf"),
+  plot = umap_clusters_plot,
+  width = 8, height = 6
+)
+
+ggsave(
+  filename = file.path(plot_dir, "08_UMAP_Condition.pdf"),
+  plot = umap_condition_plot,
+  width = 8, height = 6
+)
+
+ggsave(
+  filename = file.path(plot_dir, "09_UMAP_Patient.pdf"),
+  plot = umap_patient_plot,
+  width = 8, height = 6
+)
+
+ggsave(
+  filename = file.path(plot_dir, "10_UMAP_Celltypes.pdf"),
+  plot = celltype_umap_plot,
+  width = 10, height = 7
+)
+
+pdf(file.path(plot_dir, "11_FeaturePlot_Markers.pdf"), width = 14, height = 10)
+print(feature_marker_plot)
+dev.off()
+
+ggsave(
+  filename = file.path(plot_dir, "12_VolcanoPlot.pdf"),
+  plot = volcano_plot,
+  width = 9, height = 7
+)
+
+ggsave(
+  filename = file.path(plot_dir, "13_GO_Dotplot.pdf"),
+  plot = go_dotplot,
+  width = 10, height = 7
+)
+
+ggsave(
+  filename = file.path(plot_dir, "14_SingleR_Annotation.pdf"),
+  plot = singler_plot,
+  width = 12, height = 8
+)
+
+cat("✅ Alle erzeugten Plots wurden im Ordner 'Final_pdf_Ergebnisse' gespeichert.\n")
+cat("✅ Fertig!\n")
+
